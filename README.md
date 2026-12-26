@@ -132,4 +132,9 @@ Need zero-egress secret and PII scanning across your Atlassian Cloud workspaces 
 - **CordonKey PII & Secret Scanner for Jira (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/686752692](https://marketplace.atlassian.com/apps/686752692/cordonkey-pii-secret-scanner-for-jira)
 - **CordonKey PII & Secret Scanner for Confluence (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/469451228](https://marketplace.atlassian.com/apps/469451228/cordonkey-pii-secret-scanner-for-confluence)
 - **CordonKey IDE for JetBrains:** [plugins.jetbrains.com/plugin/37661](https://plugins.jetbrains.com/plugin/37661)
+- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/)
 - **Trust Center & Offline Utilities:** [cordonkey.revclamp.com](https://cordonkey.revclamp.com/)
+
+## License
+
+Standalone SPDX `MIT` License -- see [`LICENSE`](./LICENSE). Optional offline air-gapped Team/Enterprise `.lic` terms are documented separately in [`COMMERCIAL.md`](./COMMERCIAL.md).
