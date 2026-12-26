@@ -1,0 +1,107 @@
+name: 'RevClamp CordonKey CI Gate'
+author: 'RevClamp'
+description: 'Zero-egress, zero-echo secret, PII, .env, and HAR/Jira/Confluence export DLP scanner for GitHub Actions.'
+branding:
+  icon: 'lock'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Single file (Free Core, <= 5 MiB) or directory path (<= 25 files Free eval; up to 5,000 files with Pro offline .lic).'
+    required: true
+  mode:
+    description: 'Execution mode: auto, single, or scan.'
+    required: false
+    default: 'auto'
+  glob:
+    description: 'Optional comma-separated glob filter for directory scans (for example "**/*.env,**/*.har,**/*.json").'
+    required: false
+    default: ''
+  max-files:
+    description: 'Maximum files scanned (1..5000). Defaults to 25 in Free eval mode and 5000 in Pro mode.'
+    required: false
+    default: ''
+  scan-pii:
+    description: 'Enable Luhn-validated payment card and SSN PII detectors (true or false).'
+    required: false
+    default: 'true'
+  scan-emails:
+    description: 'Enable optional email address PII detector (true or false).'
+    required: false
+    default: 'false'
+  entropy-threshold:
+    description: 'Minimum Shannon entropy bits/char for assigned high-entropy secrets (3.5..6.0).'
+    required: false
+    default: '4.5'
+  fail-severity:
+    description: 'Minimum finding severity that fails CI: critical, high, medium, or low.'
+    required: false
+    default: 'high'
+  policy-file:
+    description: 'Optional Pro org allowlist/waiver JSON policy file (SHA-256 prefix waivers, ignored rules/globs; requires Pro offline .lic).'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Optional output path for zero-echo SARIF v2.1.0 JSON (GitHub Code Scanning).'
+    required: false
+    default: ''
+  junit-file:
+    description: 'Optional output path for strict XML 1.0 zero-echo JUnit report.'
+    required: false
+    default: ''
+  json-file:
+    description: 'Optional output path for zero-echo JSON gate report.'
+    required: false
+    default: ''
+  write-summary:
+    description: 'Write HTML-escaped zero-echo Markdown report to GITHUB_STEP_SUMMARY (<= 1 MiB cap).'
+    required: false
+    default: 'true'
+  fail-on-finding:
+    description: 'Exit non-zero when blocking findings meet fail-severity (true or false).'
+    required: false
+    default: 'true'
+  license-key:
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team or Enterprise fleet scans (or pass via REVCLAVE_LICENSE_KEY; masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+  license-file:
+    description: 'Optional path to offline Ed25519 .lic file for air-gapped runners (Team or Enterprise; must stay inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    required: false
+    default: ''
+  post-pr-comment:
+    description: 'Opt-in sticky zero-echo PR summary comment (<= 64 KiB). Default false guarantees 0 bytes outbound network egress.'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used ONLY when post-pr-comment is true (masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+
+outputs:
+  passed:
+    description: 'true when zero blocking secret or PII findings were detected; otherwise false.'
+  exit-code:
+    description: 'Deterministic gate exit code: 0 (PASS), 1 (FINDINGS DETECTED), or 2 (SECURITY/INPUT/LICENSE ERROR).'
+  mode:
+    description: 'Resolved execution mode (single or scan).'
+  tier:
+    description: 'Active execution tier (free, demo-eval, team, or enterprise).'
+  scanned-files:
+    description: 'Number of text/config/HAR files scanned.'
+  finding-count:
+    description: 'Total secret and PII findings detected (after any Pro policy waivers).'
+  blocking-count:
+    description: 'Count of findings meeting or exceeding fail-severity.'
+  waived-count:
+    description: 'Count of findings waived by Pro org policy allowlist.'
+  sarif-file:
+    description: 'Written SARIF v2.1.0 file path, if requested.'
+  junit-file:
+    description: 'Written JUnit XML file path, if requested.'
+  json-file:
+    description: 'Written JSON report file path, if requested.'
+
+runs:
+  using: 'node20'
+  main: 'src/index.mjs'

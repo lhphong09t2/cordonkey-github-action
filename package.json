@@ -1,0 +1,35 @@
+{
+  "name": "@revclamp/cordonkey-github-action",
+  "version": "1.0.0",
+  "description": "Zero-egress GitHub Action for linear-time zero-echo secret, PII, and HAR/Jira/Confluence export DLP scanning.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "license": "MIT",
+  "homepage": "https://cordonkey.revclamp.com/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lhphong09t2/cordonkey-github-action.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lhphong09t2/cordonkey-github-action/issues"
+  },
+  "keywords": [
+    "github-action",
+    "cordonkey",
+    "dlp",
+    "secret-scanner",
+    "pii",
+    "har",
+    "sarif",
+    "junit",
+    "devsecops",
+    "zero-egress"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {}
+}
