@@ -23,7 +23,7 @@ import {
   scanTextContent,
   sha256Prefix12,
 } from '../lib/dlp_engine.mjs';
-import { formatJunitXml } from '../lib/ci_formatters.mjs';
+import { formatJunitXml, formatSarif } from '../lib/ci_formatters.mjs';
 import {
   DEFAULT_PUBLIC_KEY_SPKI_B64,
   signOfflineLicense,
@@ -1025,4 +1025,50 @@ test('Static and governance invariants: pure node20 zero-shell action.yml, lhpho
       assert.deepEqual(hits, [], `${rel} failed standalone sanitization: ${JSON.stringify(hits)}`);
     }
   }
+});
+
+test('formatSarif scrubs secrets, handles 100 KB unclosed PEM in <50ms, normalizes URIs, and guards rule lookup', () => {
+  const attTok = ['AT', 'ATT3x'].join('') + 'AbCdEfGhIjKlMnOpQrStUvWx';
+  const ghpTok = ['gh', 'p'].join('') + '_' + 'B'.repeat(32);
+  const awsTok = ['AK', 'IA'].join('') + '1234567890ABCDEF';
+  const stripeTok = ['sk_', 'live_'].join('') + 'C'.repeat(24);
+  const bearerTok = 'Bearer ' + 'D'.repeat(28);
+  const pemHdr = ['-----', 'BEGIN ', 'RSA PRIVATE ', 'KEY-----'].join('');
+  const pemBody = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz+/\n'.repeat(1650);
+  const tailMarker = pemBody.slice(-48, -1);
+
+  const t0 = performance.now();
+  const raw = formatSarif({
+    findings: [
+      {
+        ruleId: 'toString',
+        severity: 'high',
+        file: '../../etc/passwd',
+        line: 4,
+        column: 1,
+        sha256Prefix: 'abcdef123456',
+        redactedPreview: `${attTok} ${awsTok}`,
+        message: `${ghpTok} ${stripeTok} ${bearerTok}\n${pemHdr}\n${pemBody}`,
+      },
+      {
+        ruleId: 'GENERIC_SECRET',
+        severity: 'medium',
+        file: 'C:\\repo\\..\\config\\.env',
+        line: 7,
+        column: 2,
+        sha256Prefix: '123456abcdef',
+        redactedPreview: '[REDACTED:GENERIC_SECRET]',
+        message: 'Clean message.',
+      },
+    ],
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `SARIF 100 KB unclosed PEM took ${elapsedMs.toFixed(2)}ms`);
+  for (const leaked of [attTok, ghpTok, awsTok, stripeTok, 'D'.repeat(28), pemHdr, tailMarker, '../', 'C:/']) {
+    assert.equal(raw.includes(leaked), false, `SARIF leaked ${leaked.slice(0, 12)}`);
+  }
+  const sarif = JSON.parse(raw);
+  const uris = sarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
+  assert.deepEqual(uris, ['etc/passwd', 'repo/config/.env']);
+  assert.equal(sarif.runs[0].results[0].message.text.includes('[REDACTED:PRIVATE_KEY]'), true);
 });
