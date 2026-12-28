@@ -4,7 +4,7 @@ Zero-egress, zero-echo GitHub Marketplace Action (`node20`, `0` external depende
 
 - **Strict Zero-Echo DLP Output:** Never prints raw matched secrets, private keys, payment cards, or SSNs to stdout, stderr, SARIF, JUnit XML, JSON, `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`, or PR comments. Emits only redacted previews (`[REDACTED_AWS_KEY]`, `[REDACTED_BEARER]`, `[REDACTED_CARD]`) plus a deterministic 12-hex `SHA-256` prefix for triage and waivers.
 - **Zero Outbound Network Egress by Default:** `post-pr-comment` defaults to `'false'`; offline Ed25519 `.lic` verification runs 100% locally via `node:crypto` (`0` bytes outbound traffic).
-- **Strictly Linear `O(n)` Detectors:** 15 built-in secret, HAR 1.2, high-entropy, and Luhn/SSN PII detectors engineered without quadratic backtracking, short-circuiting truncated PEM blocks and matching unbounded JWTs.
+- **Strictly Linear `O(n)` Detectors:** 15 built-in secret, HAR 1.2, high-entropy, and Luhn/SSN PII detectors engineered without quadratic backtracking, short-circuiting truncated PEM blocks and matching bounded JWTs.
 - **Defense-in-Depth Hardening:** Pure `node20` (no `bash` or `child_process`), immediate `::add-mask::` for runner secrets, `lstatSync` + `O_NOFOLLOW` symlink containment, SSRF/private-IP/redirect protection on opt-in PR comments, HTML/Markdown escaping, and hard UTF-8 caps (`<= 1 MiB` summary, `<= 64 KiB` PR comment).
 
 ## Free MIT Action & Offline Fleet Entitlements
@@ -12,8 +12,8 @@ Zero-egress, zero-echo GitHub Marketplace Action (`node20`, `0` external depende
 | Tier | Licensing Mode & Scope |
 |---|---|
 | **Free Core Action** | `$0` (MIT) -- Unlimited single-file scanning (`<= 5 MiB`), `<= 25`-file Free directory evaluation (`demo-eval`), all 15 zero-echo secret/HAR/PII detectors, SARIF v2.1.0, JUnit XML 1.0, and HTML-escaped Job Summary |
-| **Team (Offline `.lic`)** | Optional air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` files per run, org SHA-256 waiver/allowlist `policy-file`, HAR/Jira/Confluence export deep-scan |
-| **Enterprise (Offline `.lic`)** | Optional multi-repo org air-gapped Ed25519 `.lic` inside this GitHub Action, `0` bytes outbound license telemetry, up to `5,000` files per run, self-hosted VPC runner support |
+| **Team Annual (Offline `.lic`)** | `$399/yr` -- Shared CLI Pro Team Annual air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` files per run, org SHA-256 waiver/allowlist `policy-file`, HAR/Jira/Confluence export deep-scan (`$39/mo` Team Monthly online cache leases do not unlock Action Pro offline mode) |
+| **Enterprise Annual (Offline `.lic`)** | `$999/yr` -- Shared CLI Pro multi-repo org air-gapped Ed25519 `.lic` inside this GitHub Action, `0` bytes outbound license telemetry, up to `5,000` files per run, self-hosted VPC runner support |
 
 Learn more at our Trust Center at [cordonkey.revclamp.com](https://cordonkey.revclamp.com/).
 
@@ -68,7 +68,6 @@ jobs:
 
       - name: Run zero-echo DLP scan and export SARIF v2.1.0
         uses: lhphong09t2/cordonkey-github-action@v1
-        continue-on-error: true
         with:
           path: ./exports
           sarif-file: cordonkey-results.sarif
@@ -115,8 +114,8 @@ jobs:
 
 | Exit Code | Meaning |
 |---:|---|
-| `0` | **PASS** - Zero blocking secret or PII findings meeting `fail-severity` |
-| `1` | **FINDINGS** - One or more unwaived secrets, HAR auth headers, or PII findings met `fail-severity` |
+| `0` | **PASS / ADVISORY** - Zero blocking secret or PII findings meeting `fail-severity`, OR advisory mode (`fail-on-finding: 'false'`) where `passed` may be `false` |
+| `1` | **FINDINGS** - One or more unwaived secrets, HAR auth headers, or PII findings met `fail-severity` (when `fail-on-finding: 'true'`) |
 | `2` | **ERROR** - Invalid/expired Pro license, directory exceeded Free `25`-file eval cap, path/symlink escape refused, or invalid inputs |
 
 ## Local Verification

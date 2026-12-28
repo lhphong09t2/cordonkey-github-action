@@ -1,6 +1,6 @@
 {
   "name": "@revclamp/cordonkey-github-action",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Zero-egress GitHub Action for linear-time zero-echo secret, PII, and HAR/Jira/Confluence export DLP scanning.",
   "type": "module",
   "main": "./src/index.mjs",
