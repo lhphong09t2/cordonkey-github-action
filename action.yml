@@ -88,7 +88,7 @@ outputs:
   tier:
     description: 'Active execution tier (free, demo-eval, team, or enterprise).'
   scanned-files:
-    description: 'Number of non-skipped text/config/HAR files scanned (excludes skipped binary/empty files in single-file mode).'
+    description: 'Number of non-skipped text/config/HAR files scanned (excludes skipped binary, empty, and oversized files).'
   finding-count:
     description: 'Total secret and PII findings detected (after any Pro policy waivers).'
   blocking-count:

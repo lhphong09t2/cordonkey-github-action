@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ACTION_VERSION } from '../lib/action_runner.mjs';
+import { formatSarif } from '../lib/ci_formatters.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -103,4 +105,51 @@ test('executable docs contract: exit codes, format flags, free-tier cap, and zer
   }
   assert.ok(/0 bytes|zero[- ]egress/i.test(ymlRaw), 'action.yml must state zero-egress default');
   assert.ok(/zero[- ]egress/i.test(readme), 'README.md must state zero-egress default');
+
+  // Lockstep version parity across package.json, ACTION_VERSION, and formatSarif default
+  const pkg = JSON.parse(readRel('package.json'));
+  assert.equal(ACTION_VERSION, pkg.version, 'ACTION_VERSION must match package.json version');
+  const defaultSarif = JSON.parse(formatSarif({ findings: [] }));
+  assert.equal(defaultSarif.runs[0].tool.driver.version, pkg.version, 'formatSarif default version must match package.json version');
+  assert.equal(
+    defaultSarif.runs[0].tool.driver.informationUri,
+    'https://cordonkey-cli.revclamp.com/',
+    'SARIF driver.informationUri must point to https://cordonkey-cli.revclamp.com/'
+  );
+  assert.equal(pkg.homepage, 'https://cordonkey-cli.revclamp.com/', 'package.json homepage must point to https://cordonkey-cli.revclamp.com/');
+
+  // Storefront/pricing URL parity (zero retired Atlassian dead-end links)
+  const licSrc = readRel('lib/license_engine.mjs');
+  const fmtSrc = readRel('lib/ci_formatters.mjs');
+  const secMd = readRel('SECURITY.md');
+  for (const [label, content] of [
+    ['README.md', readme],
+    ['COMMERCIAL.md', commercial],
+    ['lib/action_runner.mjs', runnerSrc],
+    ['lib/license_engine.mjs', licSrc],
+    ['lib/ci_formatters.mjs', fmtSrc],
+  ]) {
+    assert.ok(content.includes('https://cordonkey-cli.revclamp.com/'), `${label} must link to https://cordonkey-cli.revclamp.com/`);
+  }
+  const retiredUrl = ['https://cordonkey', '.revclamp.com'].join('');
+  for (const [label, content] of [
+    ['package.json', readRel('package.json')],
+    ['action.yml', ymlRaw],
+    ['README.md', readme],
+    ['COMMERCIAL.md', commercial],
+    ['SECURITY.md', secMd],
+    ...collectJsFiles(['lib', 'src']).map((abs) => [path.relative(rootDir, abs), fs.readFileSync(abs, 'utf8')]),
+  ]) {
+    assert.equal(content.includes(retiredUrl), false, `${label} must not reference retired URL ${retiredUrl}`);
+  }
+
+  // All 18 inputs and 11 outputs documented in README.md
+  assert.equal(yml.inputs.length, 18, 'Expected 18 action.yml inputs');
+  assert.equal(yml.outputs.length, 11, 'Expected 11 action.yml outputs');
+  for (const input of yml.inputs) {
+    assert.ok(readme.includes(`\`${input}\``), `README.md must document input "${input}"`);
+  }
+  for (const output of yml.outputs) {
+    assert.ok(readme.includes(`\`${output}\``), `README.md must document output "${output}"`);
+  }
 });

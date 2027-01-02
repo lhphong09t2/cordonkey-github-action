@@ -17,6 +17,7 @@ import {
   validateGithubApiUrl,
 } from '../lib/action_runner.mjs';
 import {
+  DEFAULT_FINGERPRINT_DOMAIN_KEY,
   OWASP_FORMULA_RE,
   computeShannonEntropy,
   hmacSha256Prefix12,
@@ -26,9 +27,23 @@ import {
   scanTextContent,
   scrubSensitiveText,
   sha256Prefix12,
+  stripControlAndSurrogates,
 } from '../lib/dlp_engine.mjs';
-import { escapeCsvCell, formatJunitXml, formatSarif, formatTerminal, sanitizeSarifUri } from '../lib/ci_formatters.mjs';
-import { readBoundedTextFileSync, scanDirectory, scanSingleFile } from '../lib/file_scanner.mjs';
+import {
+  escapeCsvCell,
+  formatJson,
+  formatJunitXml,
+  formatMarkdown,
+  formatSarif,
+  formatTerminal,
+  sanitizeSarifUri,
+  sanitizeXml10,
+} from '../lib/ci_formatters.mjs';
+import { matchSimpleGlob, readBoundedTextFileSync, scanDirectory, scanSingleFile } from '../lib/file_scanner.mjs';
+import {
+  ACTION_VERSION,
+  escapeWorkflowData,
+} from '../lib/action_runner.mjs';
 import {
   DEFAULT_PUBLIC_KEY_SPKI_B64,
   signOfflineLicense,
@@ -1607,7 +1622,8 @@ test('Bounded JWT, linear config-line, ephemeral PII HMAC, SAS delimiter normali
     const f2 = r2.findings.find((f) => f.ruleId === 'CK_PII_SSN');
     assert.ok(f1 && f2);
     assert.notEqual(f1.sha256Prefix, sha256Prefix12(ssn));
-    assert.notEqual(f1.sha256Prefix, f2.sha256Prefix);
+    assert.equal(f1.sha256Prefix, f2.sha256Prefix);
+    assert.equal(f1.sha256Prefix, hmacSha256Prefix12(ssn, DEFAULT_FINGERPRINT_DOMAIN_KEY));
     assert.ok(f1.message.includes(`(hmac-sha256:${f1.sha256Prefix})`));
 
     const rSalted = scanTextContent(`SSN=${ssn}\n`, { file: 'pii.env', scanPii: true, piiSalt: 'fixed-salt' });
@@ -1760,11 +1776,12 @@ test('terminal formatting neutralizes workflow commands, Pro tier fails closed o
     assert.ok(performance.now() - tJwtPrefix < 150, 'Repeated eyJ prefix flood must finish < 150ms');
     assert.equal(floodRes.findings.length >= 1, true);
 
-    // 4. Default ephemeral HMAC-SHA256 fingerprinting for CK_KV_SECRET, CK_HAR_AUTH_HEADER, and CK_URL_CREDENTIAL
+    // 4. Deterministic zero-write keyed HMAC-SHA256 fingerprinting by default for CK_KV_SECRET, CK_HAR_AUTH_HEADER, and CK_URL_CREDENTIAL
     const kv1 = scanTextContent('password=weakpass\n', { file: 'w.env', scanPii: false }).findings[0];
     const kv2 = scanTextContent('password=weakpass\n', { file: 'w.env', scanPii: false }).findings[0];
     assert.notEqual(kv1.sha256Prefix, sha256Prefix12('weakpass'));
-    assert.notEqual(kv1.sha256Prefix, kv2.sha256Prefix);
+    assert.equal(kv1.sha256Prefix, kv2.sha256Prefix);
+    assert.equal(kv1.sha256Prefix, hmacSha256Prefix12('weakpass', DEFAULT_FINGERPRINT_DOMAIN_KEY));
     assert.ok(kv1.message.includes(`(hmac-sha256:${kv1.sha256Prefix})`));
 
     const harSample = JSON.stringify({
@@ -1776,13 +1793,15 @@ test('terminal formatting neutralizes workflow commands, Pro tier fails closed o
     const har1 = scanTextContent(harSample, { file: 'h.har', isHar: true, scanPii: false }).findings[0];
     const har2 = scanTextContent(harSample, { file: 'h.har', isHar: true, scanPii: false }).findings[0];
     assert.notEqual(har1.sha256Prefix, sha256Prefix12('Bearer weak_har_tok'));
-    assert.notEqual(har1.sha256Prefix, har2.sha256Prefix);
+    assert.equal(har1.sha256Prefix, har2.sha256Prefix);
+    assert.equal(har1.sha256Prefix, hmacSha256Prefix12('Bearer weak_har_tok', DEFAULT_FINGERPRINT_DOMAIN_KEY));
     assert.ok(har1.message.includes(`(hmac-sha256:${har1.sha256Prefix})`));
 
     const url1 = scanTextContent('https://example.org/cb?token=weak_qs_tok\n', { file: 'u.txt', scanPii: false }).findings[0];
     const url2 = scanTextContent('https://example.org/cb?token=weak_qs_tok\n', { file: 'u.txt', scanPii: false }).findings[0];
     assert.notEqual(url1.sha256Prefix, sha256Prefix12('weak_qs_tok'));
-    assert.notEqual(url1.sha256Prefix, url2.sha256Prefix);
+    assert.equal(url1.sha256Prefix, url2.sha256Prefix);
+    assert.equal(url1.sha256Prefix, hmacSha256Prefix12('weak_qs_tok', DEFAULT_FINGERPRINT_DOMAIN_KEY));
     assert.ok(url1.message.includes(`(hmac-sha256:${url1.sha256Prefix})`));
 
     const kvFixed = scanTextContent('password=weakpass\n', {
@@ -1823,6 +1842,620 @@ test('terminal formatting neutralizes workflow commands, Pro tier fails closed o
       .join('\n');
     assert.equal(nonMaskOut.includes(fpEnvKey), false, 'CORDONKEY_FINGERPRINT_KEY must not leak in stdout');
     assert.equal(kvWaiveRes.stderr.includes(fpEnvKey), false, 'CORDONKEY_FINGERPRINT_KEY must not leak in stderr');
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Pre-format zero-echo scrubbing prevents XML/JSON metacharacter leaks, prevents JSON corruption, and strips Unicode BiDi controls', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. XML-special (<>&"') and JSON-special (", \) env secrets in filenames & HAR queryString param names NEVER leak
+    const metaTok = 'Tok"Quote<&>\'\\987654';
+    const metaDir = path.join(fx.workspaceDir, 'meta_leak');
+    fs.mkdirSync(metaDir);
+    const metaEnvName = `x_${metaTok}.env`;
+    fs.writeFileSync(path.join(metaDir, metaEnvName), `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+    const metaHar = JSON.stringify({
+      log: {
+        version: '1.2',
+        entries: [
+          {
+            request: {
+              method: 'GET',
+              url: 'https://api.example.org/v1',
+              headers: [],
+              queryString: [{ name: `api_key_${metaTok}`, value: 'HarMetaSecret998877' }],
+            },
+            response: { status: 200, headers: [] },
+          },
+        ],
+      },
+    });
+    fs.writeFileSync(path.join(metaDir, 'meta.har'), metaHar);
+    const sumFile = path.join(fx.tmp, 'meta_sum.md');
+
+    const metaRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_TOKEN: metaTok,
+        GITHUB_STEP_SUMMARY: sumFile,
+        INPUT_PATH: 'meta_leak',
+        'INPUT_SARIF-FILE': 'meta_out.sarif',
+        'INPUT_JUNIT-FILE': 'meta_out.xml',
+        'INPUT_JSON-FILE': 'meta_out.json',
+      },
+    });
+    assert.equal(metaRes.exitCode, 1);
+
+    const sarifStr = fs.readFileSync(path.join(fx.workspaceDir, 'meta_out.sarif'), 'utf8');
+    const junitStr = fs.readFileSync(path.join(fx.workspaceDir, 'meta_out.xml'), 'utf8');
+    const jsonStr = fs.readFileSync(path.join(fx.workspaceDir, 'meta_out.json'), 'utf8');
+    const sumStr = fs.readFileSync(sumFile, 'utf8');
+    assert.doesNotThrow(() => JSON.parse(sarifStr), 'SARIF output must be valid JSON');
+    assert.doesNotThrow(() => JSON.parse(jsonStr), 'JSON output must be valid JSON');
+    assert.equal(JSON.parse(sarifStr).runs[0].tool.driver.version, ACTION_VERSION);
+
+    const forbiddenFragments = [
+      metaTok,
+      'Tok\\"Quote',
+      'Tok&quot;Quote',
+      'Quote&lt;&amp;&gt;&apos;',
+      '987654',
+    ];
+    for (const [label, body] of [
+      ['stdout', stripAddMaskLines(metaRes.stdout)],
+      ['stderr', metaRes.stderr],
+      ['sarif', sarifStr],
+      ['junit', junitStr],
+      ['json', jsonStr],
+      ['summary', sumStr],
+    ]) {
+      for (const frag of forbiddenFragments) {
+        assert.equal(body.includes(frag), false, `Metacharacter secret fragment "${frag}" leaked into ${label}`);
+      }
+    }
+
+    // 2. Percent-encoded secrets in binary skip notices & quoted filenames NEVER corrupt json-file or sarif-file
+    const pctDir = path.join(fx.workspaceDir, 'pct_json');
+    fs.mkdirSync(pctDir);
+    fs.writeFileSync(path.join(pctDir, 'ok.env'), 'APP=ok\n');
+    const pctAwsName = ['bin_%41%4B%49%41', 'IOSFODNN7EXAMPL9.txt'].join('');
+    fs.writeFileSync(path.join(pctDir, pctAwsName), Buffer.from([0x00, 0x01, 0x02]));
+    const quotePctName = ['a"b_%41%4B%49%41', 'IOSFODNN7EXAMPL9.env'].join('');
+    fs.writeFileSync(path.join(pctDir, quotePctName), `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+
+    const pctRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'pct_json',
+        'INPUT_SARIF-FILE': 'pct_out.sarif',
+        'INPUT_JSON-FILE': 'pct_out.json',
+      },
+    });
+    assert.equal(pctRes.exitCode, 1);
+    const pctJsonRaw = fs.readFileSync(path.join(fx.workspaceDir, 'pct_out.json'), 'utf8');
+    const pctSarifRaw = fs.readFileSync(path.join(fx.workspaceDir, 'pct_out.sarif'), 'utf8');
+    const parsedPctJson = JSON.parse(pctJsonRaw);
+    const parsedPctSarif = JSON.parse(pctSarifRaw);
+    assert.equal(parsedPctJson.scannedFiles, 2, 'Binary file must not inflate scannedFiles count');
+    assert.equal(parsedPctSarif.version, '2.1.0');
+    assert.equal(pctJsonRaw.includes('IOSFODNN7EXAMPL9'), false);
+    assert.equal(pctSarifRaw.includes('IOSFODNN7EXAMPL9'), false);
+    assert.match(pctRes.stdout, /Notices:/, 'formatTerminal must render report.notices');
+    assert.match(pctRes.stdout, /::warning title=CordonKey ScanNotice::.*Skipped binary/i);
+
+    // 3. Direct library formatJson & formatMarkdown scrub tokens, strip BiDi, and HTML-escape untrusted markup
+    const rlo = String.fromCharCode(0x202e);
+    const lri = String.fromCharCode(0x2066);
+    const lrm = String.fromCharCode(0x200e);
+    const directReport = {
+      passed: false,
+      failSeverity: 'high',
+      scanPii: true,
+      entropyThreshold: 4.5,
+      scannedFiles: 1,
+      waivedCount: 0,
+      licenseBanner: `Org <script>alert(1)</script> ${rlo}${fx.secrets.ghTok}`,
+      findings: [
+        {
+          ruleId: 'CK_GITHUB_TOKEN',
+          severity: 'critical',
+          file: `safe_${rlo}gpj${lri}.env`,
+          line: 1,
+          column: 1,
+          sha256Prefix: 'abcdef012345',
+          redactedPreview: '[REDACTED_GITHUB_TOKEN]',
+          message: `<img src=x onerror=1> ${lrm}${fx.secrets.ghTok}`,
+        },
+      ],
+      blockingFindings: [],
+      notices: [`Skipped <b>file</b> ${rlo}x.bin`],
+    };
+    const directJson = formatJson(directReport);
+    assert.doesNotThrow(() => JSON.parse(directJson));
+    assert.equal(directJson.includes(fx.secrets.ghTok), false, 'Direct formatJson must scrub vendor tokens');
+    assert.equal(directJson.includes(rlo), false, 'Direct formatJson must strip BiDi RLO');
+    assert.equal(directJson.includes(lri), false, 'Direct formatJson must strip BiDi LRI');
+
+    const directMd = formatMarkdown(directReport);
+    assert.equal(directMd.includes('<script>'), false, 'formatMarkdown must HTML-escape script tags');
+    assert.equal(directMd.includes('<img'), false, 'formatMarkdown must HTML-escape img tags');
+    assert.equal(directMd.includes('<b>file</b>'), false, 'formatMarkdown must HTML-escape notice tags');
+    assert.equal(directMd.includes(fx.secrets.ghTok), false, 'formatMarkdown must scrub raw tokens');
+    assert.equal(directMd.includes(rlo), false, 'formatMarkdown must strip BiDi RLO');
+
+    // Direct helper BiDi stripping assertions
+    const bidiSample = `a${rlo}b${lri}c${lrm}d`;
+    assert.equal(escapeHtmlMarkdown(bidiSample), 'abcd');
+    assert.equal(stripControlAndSurrogates(bidiSample), 'abcd');
+    assert.equal(sanitizeXml10(bidiSample), 'abcd');
+    assert.equal(sanitizeSarifUri(`dir/${bidiSample}.env`), 'dir/abcd.env');
+    assert.equal(escapeWorkflowData(bidiSample), 'abcd');
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Scanner precision: password-only Redis/Rediss URIs, scan-emails decoupling, **/ root globs, expanded extensions, oversized file skip, ignoreGlobs pre-discovery, unreadable dirs, and dangling symlinks', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. Password-only URIs (redis://:pass@host, rediss://:pass@host, amqps://:pass@host, postgres://:pass@host)
+    const redisText = [
+      'url: redis://:prod_redis_pass_2026@redis.internal:6379/0',
+      'tls_url: rediss://:prod_rediss_pass_2026@cache.internal:6380/0',
+      'mq_url: amqps://:prod_amqp_pass_2026@mq.internal:5671/',
+      'pg_url: postgres://:prod_pg_pass_2026@db.internal:5432/app',
+      'safe_ph: redis://:${REDIS_PASSWORD}@redis.internal:6379/0',
+      'empty_pass: redis://:@redis.internal:6379/0',
+      '',
+    ].join('\n');
+    const redisScan = scanTextContent(redisText, { file: 'redis.yml', scanPii: false });
+    const urlFindings = redisScan.findings.filter((f) => f.ruleId === 'CK_URL_CREDENTIAL');
+    assert.equal(urlFindings.length, 4, `Expected 4 password-only URI findings, got ${urlFindings.length}`);
+    for (const secretPass of ['prod_redis_pass_2026', 'prod_rediss_pass_2026', 'prod_amqp_pass_2026', 'prod_pg_pass_2026']) {
+      assert.equal(JSON.stringify(redisScan.findings).includes(secretPass), false);
+      assert.equal(scrubSensitiveText(`redis://:${secretPass}@redis.internal:6379/0`).includes(secretPass), false);
+    }
+
+    // 2. scan-emails decoupled from scan-pii
+    const emailOnlyText = `Email: cfo@enterprise-corp.com\nCard: ${fx.secrets.luhnCard}\n`;
+    const emailOnlyScan = scanTextContent(emailOnlyText, { file: 'contacts.txt', scanPii: false, scanEmails: true });
+    assert.equal(emailOnlyScan.findings.length, 1);
+    assert.equal(emailOnlyScan.findings[0].ruleId, 'CK_PII_EMAIL');
+
+    // 3. Segment-aware **/ glob matching & !exclusion globs
+    assert.equal(matchSimpleGlob('**/*.env', '.env'), true);
+    assert.equal(matchSimpleGlob('**/*.env', 'sub/.env'), true);
+    assert.equal(matchSimpleGlob('**/*.env,**/*.har,**/*.json', 'config.json'), true);
+    assert.equal(matchSimpleGlob('a/**/b.env', 'a/b.env'), true);
+    assert.equal(matchSimpleGlob('a/**/b.env', 'a/x/y/b.env'), true);
+    assert.equal(matchSimpleGlob('**/*.json,!**/package-lock.json', 'package-lock.json'), false);
+    assert.equal(matchSimpleGlob('**/*.json,!**/package-lock.json', 'app.json'), true);
+
+    const globDir = path.join(fx.workspaceDir, 'glob_root');
+    fs.mkdirSync(path.join(globDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(globDir, '.env'), `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+    fs.writeFileSync(path.join(globDir, 'config.json'), '{"api_key":"RootConfigSecret9988"}\n');
+    fs.writeFileSync(path.join(globDir, 'sub', 'nested.env'), `STRIPE=${fx.secrets.stripeKey}\n`);
+    const globRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'glob_root',
+        INPUT_GLOB: '**/*.env,**/*.har,**/*.json',
+      },
+    });
+    assert.equal(globRes.exitCode, 1);
+    assert.equal(globRes.outputs['scanned-files'], '3');
+    assert.equal(globRes.outputs['finding-count'], '3');
+
+    // 4. Expanded extensions (.ppk, .go, .java, Dockerfile, .npmrc, id_rsa) + explicit glob custom extension
+    const langDir = path.join(fx.workspaceDir, 'polyglot');
+    fs.mkdirSync(langDir);
+    const puttyHdr = ['PuTTY', '-User-Key-File-2: ssh-rsa'].join('');
+    fs.writeFileSync(path.join(langDir, 'deploy.ppk'), `${puttyHdr}\nEncryption: none\n`);
+    fs.writeFileSync(path.join(langDir, 'main.go'), `package main\nconst k = "${fx.secrets.awsKey}"\n`);
+    fs.writeFileSync(path.join(langDir, 'App.java'), `class App { String s = "${fx.secrets.stripeKey}"; }\n`);
+    fs.writeFileSync(path.join(langDir, 'Dockerfile'), `ENV TOKEN=${fx.secrets.ghTok}\n`);
+    fs.writeFileSync(path.join(langDir, '.npmrc'), `//registry.npmjs.org/:_authToken=${fx.secrets.slackTok}\n`);
+    fs.writeFileSync(path.join(langDir, 'id_rsa'), `${fx.secrets.pemBlock}\n`);
+    fs.writeFileSync(path.join(langDir, 'custom.secretcfg'), `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+
+    const polyRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'polyglot' },
+    });
+    assert.equal(polyRes.exitCode, 1);
+    assert.equal(polyRes.outputs['scanned-files'], '6');
+    assert.equal(polyRes.outputs['finding-count'], '6');
+
+    const customGlobRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'polyglot', INPUT_GLOB: '**/*.secretcfg' },
+    });
+    assert.equal(customGlobRes.exitCode, 1);
+    assert.equal(customGlobRes.outputs['scanned-files'], '1');
+    assert.equal(customGlobRes.outputs['finding-count'], '1');
+
+    // 5. >5 MiB oversized file in directory skips gracefully with warning/notice + preserves SARIF; ignoreGlobs excludes before cap & read; single-file >5 MiB fails closed exit 2
+    const bigDir = path.join(fx.workspaceDir, 'big_repo');
+    fs.mkdirSync(bigDir);
+    fs.writeFileSync(path.join(bigDir, 'app.env'), `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+    const bigLockPath = path.join(bigDir, 'package-lock.json');
+    fs.writeFileSync(bigLockPath, '{"lock":"' + 'a'.repeat(5 * 1024 * 1024 + 128) + '"}\n');
+
+    const bigDirRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        INPUT_PATH: 'big_repo',
+        'INPUT_SARIF-FILE': 'big_out.sarif',
+      },
+    });
+    assert.equal(bigDirRes.exitCode, 1, 'Oversized non-targeted lockfile must not abort scan with exit 2');
+    assert.equal(bigDirRes.outputs['scanned-files'], '1');
+    assert.equal(bigDirRes.outputs['finding-count'], '1');
+    assert.match(bigDirRes.stdout, /Skipped oversized file "package-lock\.json"/i);
+    assert.match(bigDirRes.stdout, /::warning title=CordonKey ScanNotice::.*Skipped oversized file/i);
+    const bigSarif = JSON.parse(fs.readFileSync(path.join(fx.workspaceDir, 'big_out.sarif'), 'utf8'));
+    assert.equal(bigSarif.runs[0].results.length, 1);
+
+    // Pro ignoreGlobs excludes oversized file BEFORE reading and emits zero oversized notice
+    const ignorePolPath = path.join(fx.workspaceDir, 'ignore_lock.json');
+    fs.writeFileSync(ignorePolPath, JSON.stringify({ ignoreGlobs: ['package-lock.json', '**/package-lock.json'] }));
+    const bigIgnoredRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'big_repo',
+        'INPUT_POLICY-FILE': 'ignore_lock.json',
+      },
+    });
+    assert.equal(bigIgnoredRes.exitCode, 1);
+    assert.equal(bigIgnoredRes.stdout.includes('Skipped oversized file'), false);
+
+    // Single-file mode explicitly targeting >5 MiB file still fails closed with exit 2
+    const bigSingleRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'big_repo/package-lock.json' },
+    });
+    assert.equal(bigSingleRes.exitCode, 2);
+
+    // Pro ignoreGlobs applied BEFORE max-files cap counting (27 files, 3 ignored -> passes <= 25 / partial cap cleanly)
+    const capIgnoreDir = path.join(fx.workspaceDir, 'cap_ignore');
+    fs.mkdirSync(path.join(capIgnoreDir, 'ignored_dir'), { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      fs.writeFileSync(path.join(capIgnoreDir, `keep_${i}.env`), 'APP=ok\n');
+    }
+    for (let i = 1; i <= 4; i += 1) {
+      fs.writeFileSync(path.join(capIgnoreDir, 'ignored_dir', `skip_${i}.env`), 'APP=ok\n');
+    }
+    const ignoreDirPol = path.join(fx.workspaceDir, 'ignore_dir_pol.json');
+    fs.writeFileSync(ignoreDirPol, JSON.stringify({ ignoreGlobs: ['ignored_dir/**'] }));
+    const capIgnoreRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'cap_ignore',
+        'INPUT_MAX-FILES': '5',
+        'INPUT_POLICY-FILE': 'ignore_dir_pol.json',
+      },
+    });
+    assert.equal(capIgnoreRes.exitCode, 0, capIgnoreRes.stderr || capIgnoreRes.stdout);
+    assert.equal(capIgnoreRes.outputs['scanned-files'], '5');
+
+    // 6. Dangling symlink in directory records notice & warning; unreadable subdir fails closed exit 2
+    const linkDir = path.join(fx.workspaceDir, 'link_dir');
+    fs.mkdirSync(linkDir);
+    fs.writeFileSync(path.join(linkDir, 'ok.env'), 'APP=ok\n');
+    fs.symlinkSync(path.join(linkDir, 'missing_target.env'), path.join(linkDir, 'dangling.env'));
+    const linkRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'link_dir' },
+    });
+    assert.equal(linkRes.exitCode, 0);
+    assert.equal(linkRes.outputs['scanned-files'], '1');
+    assert.match(linkRes.stdout, /Skipped dangling symbolic link: "dangling\.env"/);
+    assert.match(linkRes.stdout, /::warning title=CordonKey ScanNotice::.*dangling symbolic link/i);
+
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const permDir = path.join(fx.workspaceDir, 'perm_dir');
+      const lockedSub = path.join(permDir, 'locked_sub');
+      fs.mkdirSync(lockedSub, { recursive: true });
+      fs.writeFileSync(path.join(permDir, 'ok.env'), 'APP=ok\n');
+      fs.writeFileSync(path.join(lockedSub, 'hidden.env'), `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+      fs.chmodSync(lockedSub, 0o000);
+      try {
+        const permRes = await runCordonKeyAction({
+          cwd: fx.workspaceDir,
+          nowDate: now,
+          env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'perm_dir' },
+        });
+        assert.equal(permRes.exitCode, 2, 'Unreadable subdirectory must fail closed with exit 2');
+        assert.match(permRes.stderr, /unreadable director/i);
+      } finally {
+        fs.chmodSync(lockedSub, 0o755);
+      }
+    }
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Pro policy CLI-Pro schema parity, unknown-key fail-closed, deterministic PII+KV waivers with CORDONKEY_FINGERPRINT_SALT, license hardening, and runner defense-in-depth', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. CLI Pro .cordonkey-policy.json schema (disabledRules, waivers, minSeverity, customRules) + unknown-key fail-closed
+    const fpSalt = 'cli-pro-shared-salt-2026';
+    const polDir = path.join(fx.workspaceDir, 'cli_pol_dir');
+    fs.mkdirSync(polDir);
+    const customToken = 'acme_tok_1234567890abcdefghijklmn';
+    fs.writeFileSync(
+      path.join(polDir, 'app.env'),
+      [
+        `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}`,
+        `DB_PASSWORD=MyStaticPassword123`,
+        `CARD=${fx.secrets.luhnCard}`,
+        `EMAIL=ops@acmecorp.io`,
+        `CUSTOM=${customToken}`,
+        '',
+      ].join('\n')
+    );
+
+    const cardHash = hmacSha256Prefix12(fx.secrets.luhnCard, fpSalt);
+    const kvHash = hmacSha256Prefix12('MyStaticPassword123', fpSalt);
+    const cliPolicyPath = path.join(fx.workspaceDir, 'cli_policy.json');
+    fs.writeFileSync(
+      cliPolicyPath,
+      JSON.stringify({
+        disabledRules: ['CK_AWS_ACCESS_KEY'],
+        minSeverity: 'medium',
+        waivers: [
+          {
+            sha256Prefix: cardHash,
+            ruleId: 'CK_PII_PAYMENT_CARD',
+            file: 'app.env',
+            owner: 'sec@example.com',
+            reason: 'Synthetic test card',
+            expiresAt: '2027-12-31T00:00:00Z',
+          },
+          {
+            sha256Prefix: kvHash,
+            ruleId: 'CK_KV_SECRET',
+            file: 'app.env',
+            expiresAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        customRules: [
+          {
+            id: 'acme-internal-token',
+            pattern: 'acme_tok_[A-Za-z0-9]{24}',
+            severity: 'high',
+            message: 'Internal Acme token detected',
+          },
+        ],
+      })
+    );
+
+    const cliPolRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        CORDONKEY_FINGERPRINT_SALT: fpSalt,
+        INPUT_PATH: 'cli_pol_dir',
+        'INPUT_SCAN-EMAILS': 'true',
+        'INPUT_POLICY-FILE': 'cli_policy.json',
+      },
+    });
+    assert.equal(cliPolRes.exitCode, 1);
+    // AWS (disabledRules), CARD (active waiver), EMAIL (minSeverity=medium suppresses low) -> 3 waived
+    // DB_PASSWORD (expired waiver) + CUSTOM (customRules) -> 2 active findings
+    assert.equal(cliPolRes.outputs['waived-count'], '3');
+    assert.equal(cliPolRes.outputs['finding-count'], '2');
+    assert.ok(cliPolRes.stdout.includes(`::add-mask::${fpSalt}`), 'CORDONKEY_FINGERPRINT_SALT must be masked');
+    assert.equal(stripAddMaskLines(cliPolRes.stdout).includes(fpSalt), false);
+    assert.equal(cliPolRes.stdout.includes(customToken), false, 'Custom rule raw match must never echo');
+    assert.match(cliPolRes.stdout, /acme-internal-token/);
+    assert.match(cliPolRes.stdout, /Ignored 1 expired waiver/i);
+
+    // Unknown top-level policy key fails closed (exit 2)
+    const unknownPolPath = path.join(fx.workspaceDir, 'unknown_pol.json');
+    fs.writeFileSync(unknownPolPath, JSON.stringify({ allowlist: ['abcdef012345'] }));
+    const unknownPolRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'clean/.env.example',
+        'INPUT_POLICY-FILE': 'unknown_pol.json',
+      },
+    });
+    assert.equal(unknownPolRes.exitCode, 2);
+    assert.match(unknownPolRes.stderr, /Unknown policy field/i);
+
+    // Unsafe ReDoS custom rule fails closed (exit 2)
+    const redosPolPath = path.join(fx.workspaceDir, 'redos_pol.json');
+    fs.writeFileSync(redosPolPath, JSON.stringify({ customRules: [{ id: 'bad-rule', pattern: '(a+)+b' }] }));
+    const redosPolRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'clean/.env.example',
+        'INPUT_POLICY-FILE': 'redos_pol.json',
+      },
+    });
+    assert.equal(redosPolRes.exitCode, 2);
+
+    // CORDONKEY_FINGERPRINT_KEY also propagates into piiSalt for CK_PII_PAYMENT_CARD determinism
+    const cardOnlyFile = path.join(fx.workspaceDir, 'card_only.env');
+    fs.writeFileSync(cardOnlyFile, `CARD=${fx.secrets.luhnCard}\n`);
+    const fpKeyOnly = 'org-key-propagates-pii-2026';
+    const cardWaivePol = path.join(fx.workspaceDir, 'card_waive.json');
+    fs.writeFileSync(cardWaivePol, JSON.stringify({ allowlistSha256Prefixes: [hmacSha256Prefix12(fx.secrets.luhnCard, fpKeyOnly)] }));
+    const piiPropRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        CORDONKEY_FINGERPRINT_KEY: fpKeyOnly,
+        INPUT_PATH: 'card_only.env',
+        'INPUT_POLICY-FILE': 'card_waive.json',
+      },
+    });
+    assert.equal(piiPropRes.exitCode, 0, piiPropRes.stderr || piiPropRes.stdout);
+    assert.equal(piiPropRes.outputs['waived-count'], '1');
+
+    // 2. License engine hardening: maxSeats, trimmed strings, direct object depth/proto, nowDate, Polar cache lease / monthly / online / starter, publicKeyPem, renewal URL
+    const pubPem = fx.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    assert.equal(verifyOfflineLicense(fx.teamLic, { publicKeyPem: pubPem, nowDate: now }).status, 'VALID');
+
+    const tooManyTeamSeats = signOfflineLicense({ ...fx.teamLic, seats: 101 }, fx.privateKey);
+    assert.equal(verifyOfflineLicense(tooManyTeamSeats, { publicKey: fx.publicKey, nowDate: now }).status, 'INVALID_SEATS');
+    const tooManyEntSeats = signOfflineLicense({ ...fx.teamLic, plan: 'enterprise', seats: 1001 }, fx.privateKey);
+    assert.equal(verifyOfflineLicense(tooManyEntSeats, { publicKey: fx.publicKey, nowDate: now }).status, 'INVALID_SEATS');
+
+    assert.throws(() => signOfflineLicense({ ...fx.teamLic, org: '   ' }, fx.privateKey));
+    assert.throws(() => signOfflineLicense({ ...fx.teamLic, licenseId: 123 }, fx.privateKey));
+    assert.equal(verifyOfflineLicense({ ...fx.teamLic, org: '  \t ' }, { publicKey: fx.publicKey, nowDate: now }).status, 'MISSING_CLAIMS');
+    assert.equal(verifyOfflineLicense({ ...fx.teamLic, licenseId: 123 }, { publicKey: fx.publicKey, nowDate: now }).status, 'MISSING_CLAIMS');
+
+    // Direct object prototype-pollution & depth > 16 & array rejection
+    const pollutedObj = Object.create(null);
+    Object.assign(pollutedObj, fx.teamLic);
+    Object.defineProperty(pollutedObj, '__proto__', { value: { polluted: true }, enumerable: true });
+    assert.equal(verifyOfflineLicense(pollutedObj, { publicKey: fx.publicKey, nowDate: now }).status, 'MALFORMED_LICENSE');
+    let deepObj = { leaf: 1 };
+    for (let i = 0; i < 20; i += 1) deepObj = { child: deepObj };
+    assert.equal(verifyOfflineLicense({ ...fx.teamLic, extra: deepObj }, { publicKey: fx.publicKey, nowDate: now }).status, 'MALFORMED_LICENSE');
+    assert.equal(verifyOfflineLicense([fx.teamLic], { publicKey: fx.publicKey, nowDate: now }).status, 'MALFORMED_LICENSE');
+
+    // Non-Date nowDate & NaN Date fail closed in both license_engine and action_runner (no RangeError)
+    assert.equal(verifyOfflineLicense(fx.teamLic, { publicKey: fx.publicKey, nowDate: 'not-a-date' }).status, 'INVALID_CLOCK');
+    assert.equal(verifyOfflineLicense(fx.teamLic, { publicKey: fx.publicKey, nowDate: null }).status, 'INVALID_CLOCK');
+    for (const badNow of ['not-a-date', null, new Date(Number.NaN)]) {
+      const badClockAction = await runCordonKeyAction({
+        cwd: fx.workspaceDir,
+        nowDate: badNow,
+        env: { GITHUB_WORKSPACE: fx.workspaceDir, INPUT_PATH: 'clean/.env.example' },
+      });
+      assert.equal(badClockAction.exitCode, 2, `Expected exit 2 for invalid nowDate ${String(badNow)}`);
+      assert.match(badClockAction.stderr, /INVALID_CLOCK/i);
+    }
+
+    // Polar cache leases, monthly/online/starter plans, and raw Polar keys return actionable guidance
+    for (const badPlanDoc of [
+      { ...fx.teamLic, kind: 'polar_cache_lease', graceDays: 7, lastSeenAt: '2026-12-25T00:00:00Z' },
+      { ...fx.teamLic, billingCadence: 'monthly' },
+      { ...fx.teamLic, licenseMode: 'online' },
+      { schemaVersion: 1, plan: 'team_monthly' },
+      { ...fx.teamLic, plan: 'starter' },
+    ]) {
+      const res = verifyOfflineLicense(badPlanDoc, { publicKey: fx.publicKey, nowDate: now });
+      assert.equal(res.valid, false);
+      assert.equal(res.status, 'OFFLINE_PLAN_NOT_ALLOWED');
+      assert.match(res.error, /https:\/\/cordonkey-cli\.revclamp\.com\/#pricing/);
+      assert.match(res.error, /CLI-only/i);
+    }
+    const rawPolarRes = verifyOfflineLicense('REVCLAMP-CK-ABCD-1234-EFGH-5678', { publicKey: fx.publicKey, nowDate: now });
+    assert.equal(rawPolarRes.status, 'MALFORMED_JSON');
+    assert.match(rawPolarRes.error, /cordonkey-pro license activate/);
+    assert.match(rawPolarRes.error, /https:\/\/cordonkey-cli\.revclamp\.com\/#pricing/);
+
+    const expiredRes = verifyOfflineLicense(
+      signOfflineLicense(
+        { ...fx.teamLic, issuedAt: '2025-01-01T00:00:00Z', expiresAt: '2025-02-01T00:00:00Z', graceDays: 0 },
+        fx.privateKey
+      ),
+      { publicKey: fx.publicKey, nowDate: now }
+    );
+    assert.equal(expiredRes.status, 'EXPIRED');
+    assert.match(expiredRes.error, /https:\/\/cordonkey-cli\.revclamp\.com\/#pricing/);
+    assert.ok(expiredRes.claims && expiredRes.claims.signature === undefined);
+
+    // 3. Defense-in-depth: SAFE_REPO_RE rejects .. / ., RUNNER_TEMP relPath has zero .., Team max-files > 2500 fails closed
+    const evFile = path.join(fx.tmp, 'pr_dot.json');
+    fs.writeFileSync(evFile, JSON.stringify({ pull_request: { number: 77 } }));
+    let dotFetchCalls = 0;
+    for (const badRepo of ['../admin', './repo', 'org/..', 'org/.']) {
+      await runCordonKeyAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        fetchImpl: async () => {
+          dotFetchCalls += 1;
+          return { status: 200, headers: new Headers(), json: async () => [] };
+        },
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          GITHUB_REPOSITORY: badRepo,
+          GITHUB_EVENT_PATH: evFile,
+          'INPUT_GITHUB-TOKEN': 'ghs_test_dot_repo_token_1234',
+          'INPUT_POST-PR-COMMENT': 'true',
+          INPUT_PATH: 'clean/.env.example',
+        },
+      });
+    }
+    assert.equal(dotFetchCalls, 0, 'SAFE_REPO_RE must reject . and .. segments before fetch');
+
+    const runnerTempDir = path.join(fx.tmp, 'rt_clean');
+    fs.mkdirSync(runnerTempDir);
+    const rtFile = path.join(runnerTempDir, 'temp_secret.env');
+    fs.writeFileSync(rtFile, `AWS_ACCESS_KEY_ID=${fx.secrets.awsKey}\n`);
+    const rtRes = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: runnerTempDir,
+        INPUT_PATH: rtFile,
+      },
+    });
+    assert.equal(rtRes.exitCode, 1);
+    assert.equal(rtRes.report.findings[0].file, 'temp_secret.env');
+    assert.equal(rtRes.report.findings[0].file.includes('..'), false);
+
+    const teamOverCap = await runCordonKeyAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        INPUT_PATH: 'clean',
+        'INPUT_MAX-FILES': '3000',
+      },
+    });
+    assert.equal(teamOverCap.exitCode, 2, 'Explicit max-files > Team tier cap (2500) must fail closed');
+    assert.match(teamOverCap.stderr, /2500/);
   } finally {
     fs.rmSync(fx.tmp, { recursive: true, force: true });
   }
